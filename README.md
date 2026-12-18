@@ -173,3 +173,7 @@ To run your working copy in Orca, `orca plugin dev load .` (it prints an approva
 | `src/d-html.ts`, `d-css.ts` | Drawing |
 | `src/deck-frame.ts` | The page's clicks and keys |
 | `src/fixtures/` | The made-up kite shop the tests run on |
+
+## License
+
+MIT. See [LICENSE](LICENSE).
