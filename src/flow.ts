@@ -406,8 +406,9 @@ export function pullsQuery(first: boolean): string {
 }
 
 /**
- * The change check: one cheap query for every flow repository (about a point in all), read before
- * the full read (many pages, and sub-issues at about 40 points for 20 specs). Each repository's
+ * The change check: one cheap query for every flow repository (3 points for 4 repositories when
+ * measured), read before the full read (several pages, and sub-issues at about 2.5 points a spec).
+ * Each repository's
  * most recently updated issue and PR (any state: closing or merging updates it), its triage label
  * file and its default branch. The worker reads a repository again only when this changes, or when
  * its last read is old (a change GitHub does not date, such as a sub-issue linked, still lands).

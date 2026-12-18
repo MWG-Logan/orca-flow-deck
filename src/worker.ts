@@ -364,6 +364,8 @@ export function createActivate(deps: Deps) {
         sources.flows = []
         return
       }
+      // The PR read may just have paused the budget: keep the last flows and ask GitHub nothing.
+      if (paused(budget, deps.now())) return
       const gql = (query: string, vars: Record<string, string>) => deps.ghGraphql(s.ghPath, query, vars)
       // The change check first: a repository is read in full only when it changed or its read is old.
       let sigs: Record<string, string | null> = {}
@@ -380,12 +382,15 @@ export function createActivate(deps: Deps) {
       for (const repo of repos) {
         const kept = flowReads.get(repo)
         const sig = sigs[repo] ?? null
-        if (kept && sig !== null && kept.sig === sig && deps.now() - kept.at < FLOW_MAX_AGE) {
+        const fresh = kept && sig !== null && kept.sig === sig && deps.now() - kept.at < FLOW_MAX_AGE
+        // Paused by an earlier repository's refusal: the rest keep their last read, without an error of their own.
+        if (kept && (fresh || paused(budget, deps.now()))) {
           flows.push(kept.flow)
+          if (fresh) errors.delete(`flow ${repo}`)
           continue
         }
+        if (paused(budget, deps.now())) continue
         try {
-          if (paused(budget, deps.now())) throw new Error(pausedMessage(budget))
           const flow = parseFlow(await readFlow(gql, repo))
           flowReads.set(repo, { sig, at: deps.now(), flow })
           flows.push(flow)

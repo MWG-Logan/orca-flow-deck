@@ -537,3 +537,60 @@ test('a flow read older than half an hour is read again, changed or not', async 
   assert.equal(reads.length, fullRead * 2, 'old: read again')
   await worker.deactivate()
 })
+
+test('a refusal during the PR read: the flow is not read, and the back-off does not grow on its own', async () => {
+  let refuse = false
+  let now = 1_000
+  const flowReads: string[] = []
+  const gh = flowGh()
+  const r = rig({
+    now: () => now,
+    ghGraphql: async (g, query, vars) => {
+      if (query.includes('search(query:$open')) {
+        r.calls.push(`gh ${g} ${vars.open}`)
+        if (refuse) throw new Error('gh: API rate limit already exceeded for user ID 1.')
+        return ghAnswer()
+      }
+      flowReads.push(query)
+      return gh(g, query, vars)
+    }
+  })
+  const host = mockHost({ results: { 'statusBar.update': { ok: true } }, settings: { ...SETTINGS, flowRepos: 'example-kites/kites' } as never })
+  const worker = await mountWorker({ default: createActivate(r.deps), deactivate }, { host })
+  await worker.request('deck.get', { refresh: true })
+  await settle()
+  refuse = true
+  const before = flowReads.length
+  const refused = await worker.request('deck.get', { refresh: true })
+  assert.equal(flowReads.length, before, 'paused by the PR read: no flow call, not even the change check')
+  assert.ok(refused.d.pages[specPlateId('example-kites/kites', 100)], 'the last flow read still shows')
+  assert.ok(!refused.errors.some((e) => e.source.startsWith('flow ')), 'a skipped flow is not an error')
+  // The first back-off is 5 minutes: after it, GitHub is asked again.
+  refuse = false
+  now += 5 * 60_000 + 1
+  const resumed = await worker.request('deck.get', { refresh: true })
+  assert.ok(!resumed.errors.some((e) => e.source === 'github budget'), 'resumed after exactly one back-off')
+  await worker.deactivate()
+})
+
+test('a flow read that failed and is then kept unchanged no longer shows its old error', async () => {
+  let fail = true
+  const gh = flowGh()
+  const probe = { data: { r0: { defaultBranchRef: { name: 'main' }, labelsMd: null, issues: { nodes: [{ updatedAt: '2030-06-07T10:00:00Z' }] }, pullRequests: { nodes: [] } } } }
+  const { worker } = await run(
+    { flowRepos: 'example-kites/kites' },
+    {
+      ghGraphql: async (g, query, vars) => {
+        if (query.includes('r0: repository(')) return probe
+        if (fail && query.includes('subIssues')) throw new Error('gh: HTTP 502')
+        return gh(g, query, vars)
+      }
+    }
+  )
+  fail = false
+  const read = await worker.request('deck.get', { refresh: true })
+  assert.deepEqual(read.errors, [], 'read again after the failure, and it worked')
+  const kept = await worker.request('deck.get', { refresh: true })
+  assert.deepEqual(kept.errors, [])
+  await worker.deactivate()
+})
