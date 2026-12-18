@@ -1,0 +1,109 @@
+{
+  "manifestVersion": 2,
+  "id": "flow-deck",
+  "name": "Flow Deck",
+  "version": "0.1.0",
+  "description": "One page for your GitHub work: a rail with every piece of work, Your move built from your open PRs and the Pocock flow with one button each, and Activity. Opening a piece of work shows its path to done: a spec's tickets in blocking order, or the PRs of a stack. An empty setting is filled in from gh's sign-in and Orca's projects. The deck only reads; it never merges, comments or writes to a repo.",
+  "engines": {
+    "orca": ">=1.4.259"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "deck",
+        "title": "Flow Deck",
+        "icon": "gauge",
+        "entry": "src/deck-frame.ts"
+      }
+    ],
+    "commands": [
+      {
+        "id": "flow-deck.refresh",
+        "title": "Flow Deck: Refresh now"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "deck",
+        "text": "deck",
+        "icon": "gauge",
+        "tooltip": "Flow Deck (click to refresh)",
+        "command": "flow-deck.refresh"
+      }
+    ],
+    "settings": [
+      {
+        "key": "githubAuthor",
+        "title": "GitHub login",
+        "description": "Whose pull requests the deck shows. Empty: the account gh is signed in as.",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "repos",
+        "title": "Repositories",
+        "description": "One owner/name per line. Empty: every Git project in Orca with a GitHub remote.",
+        "type": "string",
+        "multiline": true,
+        "default": ""
+      },
+      {
+        "key": "flowRepos",
+        "title": "Flow repositories",
+        "description": "Repositories run with the Pocock flow (setup-matt-pocock-skills): owner/name, one per line. Each spec becomes a plate whose path to done is its tickets in blocking order, with work that has merged but is still open counted as landed. Read-only, through gh, on the GitHub timer. Empty: the Git projects in Orca whose checkout has docs/agents/triage-labels.md.",
+        "type": "string",
+        "multiline": true,
+        "default": ""
+      },
+      {
+        "key": "people",
+        "title": "People",
+        "description": "Optional. GitHub login=name, one per line (robin-example=Robin), so a step reads \"Robin\" and not the login.",
+        "type": "string",
+        "multiline": true,
+        "default": ""
+      },
+      {
+        "key": "ghMinutes",
+        "title": "GitHub refresh (minutes)",
+        "description": "How often pull requests are read.",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 30,
+        "default": 3
+      },
+      {
+        "key": "ghPath",
+        "title": "gh command",
+        "description": "A name found on your PATH, or a full path.",
+        "type": "string",
+        "default": "gh"
+      }
+    ],
+    "customEditors": [
+      {
+        "id": "deck",
+        "title": "Flow Deck",
+        "extensions": [
+          ".flowdeck"
+        ],
+        "entry": "src/deck-frame.ts",
+        "frame": "isolated"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "workspace:read"
+    }
+  ]
+}
