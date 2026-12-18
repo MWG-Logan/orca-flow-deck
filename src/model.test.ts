@@ -1,7 +1,7 @@
 // The PR cards on made-up PRs (fixtures/github.ts): one batched `gh api graphql` answer.
 import { assert, test } from 'orca/testing'
 import { ghSmall as gh, ME, REPOS } from './fixtures/github'
-import { buildDeck, prSearches, prsFromGql, statusText, toPrCard, type GqlPr } from './model'
+import { buildDeck, PR_QUERY, prSearches, prsFromGql, statusText, toPrCard, type GqlAnswer, type GqlPr } from './model'
 
 const TODAY = '2030-06-07'
 const openPr = (ref: string) => (gh.data!.open!.nodes as GqlPr[]).find((p) => p.url.endsWith(`/${ref.replace('#', '/pull/')}`))!
@@ -85,15 +85,33 @@ test('drafts, behind, failing checks, changes requested and the merge queue', ()
 })
 
 test('the open list is ranked: broken first, then owed by you, then waiting, drafts last', () => {
-  const { open, merged } = prsFromGql(gh)
+  const { open, merged } = prsFromGql(gh, TODAY)
   assert.deepEqual(open.map((p) => p.number), [281, 189, 187, 48, 71, 249, 132])
   assert.deepEqual(merged.map((m) => m.number), [232, 13, 12])
+})
+
+test('merged today comes from the two-day history: its UTC day on or after today', () => {
+  const h = (number: number, mergedAt: string) => ({ ...(gh.data!.open!.nodes[0] as GqlPr), number, url: `https://github.com/o/r/pull/${number}`, state: 'MERGED', mergedAt })
+  const two: GqlAnswer = { data: { open: { nodes: [] }, history: { nodes: [h(1, '2030-06-07T00:10:00Z'), h(2, '2030-06-06T23:50:00Z'), h(3, '2030-06-07T20:00:00Z')] } } }
+  assert.deepEqual(prsFromGql(two, TODAY).merged.map((m) => m.number), [3, 1])
+  assert.deepEqual(prsFromGql(two).merged, [], 'no day, no merged-today list')
 })
 
 test('the batched searches cover the author and every repo', () => {
   const q = prSearches(ME, REPOS, TODAY)
   assert.equal(q.open, 'is:pr is:open author:pat-example repo:example-kites/kites repo:example-kites/infra repo:example-kites/deploys repo:example-kites/patterns')
-  assert.ok(q.merged.includes('is:merged') && q.merged.includes('merged:>=2030-06-07'))
+  assert.ok(q.history.includes('is:merged') && q.history.includes('merged:>=2030-06-05'))
+  assert.deepEqual(Object.keys(q), ['open', 'history'], 'one search for merged PRs, not two')
+})
+
+test('the PR query: thread ids only, the history carries what a merged card shows, and the rate limit', () => {
+  assert.ok(!/ merged: search/.test(PR_QUERY), 'merged today is read from the history')
+  assert.match(PR_QUERY, /rateLimit\{remaining limit resetAt\}/)
+  // A thread's comments are its own request for every thread: that was most of the query's cost.
+  const threads = [...PR_QUERY.matchAll(/reviewThreads\(first:100\)\{([^\n]*)\}/g)].map((m) => m[1])
+  assert.deepEqual(threads, ['nodes{id isResolved}', 'nodes{id isResolved}'], 'open and merged PRs alike')
+  const hist = PR_QUERY.slice(PR_QUERY.indexOf('fragment hist'))
+  for (const field of ['latestReviews(', 'timelineItems(', 'reviewThreads(']) assert.ok(hist.includes(field), field)
 })
 
 test('no gh still builds an empty deck that names its errors', () => {

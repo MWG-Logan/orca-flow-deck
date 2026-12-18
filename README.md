@@ -39,6 +39,12 @@ flowchart LR
 
 GitHub is read on a timer (three minutes by default), when a setting changes, and when you press refresh.
 
+Every read spends your GitHub GraphQL points: 5,000 an hour, shared with `gh` and everything else signed in as you. The deck keeps its reads small:
+
+- Review-thread authors are looked up once per thread and kept, not read again on every refresh.
+- A flow repository is read in full only when a cheap change check finds something new, or its last read is half an hour old.
+- When less than a quarter of the hour is left, the deck stops reading until GitHub resets the hour. When GitHub refuses for its rate limit, it waits 5 minutes, doubling up to an hour. Either way, it keeps the last read on screen and says until when.
+
 ## What you need
 
 | What | Version |
@@ -165,6 +171,7 @@ To run your working copy in Orca, `orca plugin dev load .` (it prints an approva
 | --- | --- |
 | `orca-plugin.json` | The manifest: settings and the access it asks for |
 | `src/worker.ts` | Settings, the timer, reading GitHub, and the Copy action |
+| `src/budget.ts`, `threads.ts` | When the deck pauses to spare your GitHub points, and the review-thread authors it keeps |
 | `src/detect.ts` | What an empty setting stands for: gh's login, and repositories from Orca's projects |
 | `src/model.ts`, `prs.ts`, `plates.ts`, `events.ts`, `store.ts` | GitHub's answer to PRs, plates, the changes between reads, and what is stored |
 | `src/flow.ts`, `scripts/flow.ts` | The Pocock flow from GitHub, and a script that prints it for one repository |
