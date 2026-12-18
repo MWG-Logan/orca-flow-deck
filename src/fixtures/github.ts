@@ -78,7 +78,8 @@ export function pr(ref: string, title: string, x: PrSpec = {}): GqlPr {
   }
 }
 
-export const answer = (open: GqlPr[], merged: GqlPr[] = [], history: GqlPr[] = []): GqlAnswer => ({ data: { open: { nodes: open }, merged: { nodes: merged }, history: { nodes: [...merged, ...history] } } })
+/** What the PR query answers: open PRs, and the merged ones (today's first) in the two-day history. */
+export const answer = (open: GqlPr[], merged: GqlPr[] = [], history: GqlPr[] = []): GqlAnswer => ({ data: { open: { nodes: open }, history: { nodes: [...merged, ...history] } } })
 
 // ---------------------------------------------------------------------------------------------
 // Friday 2030-06-07: three stacks, a few single PRs, and what merged that day.

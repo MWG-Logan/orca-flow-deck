@@ -283,7 +283,7 @@ const detecting: Partial<Deps> = {
 const scoped = (vars: Record<string, string>) => {
   const repos = new Set((vars.open.match(/repo:(\S+)/g) ?? []).map((r) => r.slice(5)))
   const answer = ghAnswer()
-  for (const key of ['open', 'merged', 'history']) answer.data[key].nodes = answer.data[key].nodes.filter((n: { repository: { nameWithOwner: string } }) => repos.has(n.repository.nameWithOwner))
+  for (const key of ['open', 'history']) answer.data[key].nodes = answer.data[key].nodes.filter((n: { repository: { nameWithOwner: string } }) => repos.has(n.repository.nameWithOwner))
   return answer
 }
 
@@ -403,4 +403,137 @@ test('tool PATH: the usual folders first, joined the platform\'s way, in the var
   assert.equal(win.PATH, undefined, 'no second PATH beside Path')
   assert.equal(win.GH_HOST, 'x')
   assert.equal(toolEnv({}, {}, ['/bin'], ':').PATH, '/bin')
+})
+
+// ---------------------------------------------------------------------------------------------
+// The GitHub budget
+
+const withRate = (remaining: number, resetAt = '2099-01-01T00:00:00Z') => ({ ...ghAnswer(), data: { ...ghAnswer().data, rateLimit: { remaining, limit: 5000, resetAt } } })
+const ghCalls = (r: Rig) => r.calls.filter((c) => c.startsWith('gh ')).length
+
+test('under a quarter of the hour left: the next refreshes read nothing and say until when', async () => {
+  const r = rig({ ghGraphql: async (gh, query, vars) => (r.calls.push(`gh ${gh} ${vars.open}`), withRate(1000)) })
+  const worker = await mountWorker({ default: createActivate(r.deps), deactivate }, { host: hostWithStatusBar() })
+  assert.equal((await worker.request('deck.get', { refresh: true })).prs.length, 7)
+  await settle()
+  const before = ghCalls(r)
+  const deck = await worker.request('deck.get', { refresh: true })
+  assert.equal(ghCalls(r), before, 'paused: no GitHub call')
+  assert.equal(deck.prs.length, 7, 'the last read stays on the deck')
+  const budget = deck.errors.find((e) => e.source === 'github budget')
+  assert.match(budget?.message ?? '', /^1000 of 5000 GitHub points left this hour: paused until /)
+  await worker.deactivate()
+})
+
+test('plenty left: every refresh reads, and nothing is said about the budget', async () => {
+  const r = rig({ ghGraphql: async (gh, query, vars) => (r.calls.push(`gh ${gh} ${vars.open}`), withRate(4000)) })
+  const worker = await mountWorker({ default: createActivate(r.deps), deactivate }, { host: hostWithStatusBar() })
+  await worker.request('deck.get', { refresh: true })
+  await settle()
+  const before = ghCalls(r)
+  const deck = await worker.request('deck.get', { refresh: true })
+  assert.equal(ghCalls(r), before + 1)
+  assert.deepEqual(deck.errors, [])
+  await worker.deactivate()
+})
+
+test('GitHub refusing for its rate limit: the next refresh waits instead of asking again', async () => {
+  let refuse = false
+  const r = rig({
+    ghGraphql: async (gh, query, vars) => {
+      r.calls.push(`gh ${gh} ${vars.open}`)
+      if (refuse) throw new Error('gh: API rate limit already exceeded for user ID 1.')
+      return ghAnswer()
+    }
+  })
+  const worker = await mountWorker({ default: createActivate(r.deps), deactivate }, { host: hostWithStatusBar() })
+  await worker.request('deck.get', { refresh: true })
+  await settle()
+  refuse = true
+  const refused = await worker.request('deck.get', { refresh: true })
+  assert.deepEqual(refused.errors.map((e) => e.source).sort(), ['github', 'github budget'])
+  await settle()
+  const before = ghCalls(r)
+  const deck = await worker.request('deck.get', { refresh: true })
+  assert.equal(ghCalls(r), before, 'backing off: no GitHub call')
+  assert.match(deck.errors.find((e) => e.source === 'github budget')!.message, /^GitHub refused for its rate limit: paused until /)
+  await worker.deactivate()
+})
+
+test('review-thread authors are looked up once, then kept', async () => {
+  const lookups: string[] = []
+  const threaded = () => {
+    const a = ghAnswer()
+    a.data.open.nodes[0].reviewThreads = { nodes: [{ id: 'PRRT_one', isResolved: false }, { id: 'PRRT_two', isResolved: false }] }
+    return a
+  }
+  const r = rig({
+    ghGraphql: async (gh, query, vars) => {
+      if (query.includes('nodes(ids:')) {
+        lookups.push(query)
+        return { data: { nodes: [{ id: 'PRRT_one', comments: { nodes: [{ author: { __typename: 'Bot', login: 'review-bot' } }] } }, { id: 'PRRT_two', comments: { nodes: [{ author: { __typename: 'User', login: 'robin-example' } }] } }] } }
+      }
+      r.calls.push(`gh ${gh} ${vars.open}`)
+      return threaded()
+    }
+  })
+  const worker = await mountWorker({ default: createActivate(r.deps), deactivate }, { host: hostWithStatusBar() })
+  const first = await worker.request('deck.get', { refresh: true })
+  assert.equal(lookups.length, 1)
+  assert.match(lookups[0], /"PRRT_one","PRRT_two"/)
+  const card = first.prs.find((p) => p.url === ghAnswer().data.open.nodes[0].url)!
+  assert.equal(card.botThreads, 1)
+  assert.equal(card.humanThreads, 1)
+  await settle()
+  await worker.request('deck.get', { refresh: true })
+  assert.equal(lookups.length, 1, 'known authors are not asked for again')
+  await worker.deactivate()
+})
+
+test('a flow repository that has not changed is not read again', async () => {
+  let issueAt = '2030-06-07T10:00:00Z'
+  const reads: string[] = []
+  const probes: string[] = []
+  const gh = flowGh()
+  const { worker } = await run(
+    { flowRepos: 'example-kites/kites' },
+    {
+      ghGraphql: async (g, query, vars) => {
+        if (query.includes('r0: repository(')) {
+          probes.push(query)
+          return { data: { rateLimit: { remaining: 4000, limit: 5000, resetAt: '2099-01-01T00:00:00Z' }, r0: { defaultBranchRef: { name: 'main' }, labelsMd: null, issues: { nodes: [{ updatedAt: issueAt }] }, pullRequests: { nodes: [{ updatedAt: '2030-06-07T09:00:00Z' }] } } } }
+        }
+        reads.push(query)
+        return gh(g, query, vars)
+      }
+    }
+  )
+  const fullRead = reads.length
+  assert.ok(fullRead > 0, 'the first refresh reads the flow')
+  // Start-up and the first request may both have refreshed; the second found nothing new.
+  const probed = probes.length
+  const second = await worker.request('deck.get', { refresh: true })
+  assert.equal(probes.length, probed + 1)
+  assert.equal(reads.length, fullRead, 'unchanged: only the change check ran')
+  assert.ok(second.d.pages[specPlateId('example-kites/kites', 100)], 'the kept flow still shows')
+  issueAt = '2030-06-07T10:05:00Z'
+  await worker.request('deck.get', { refresh: true })
+  assert.equal(reads.length, fullRead * 2, 'an issue changed: read again')
+  await worker.deactivate()
+})
+
+test('a flow read older than half an hour is read again, changed or not', async () => {
+  let now = 1_000
+  const reads: string[] = []
+  const gh = flowGh()
+  const probe = { data: { r0: { defaultBranchRef: { name: 'main' }, labelsMd: null, issues: { nodes: [{ updatedAt: '2030-06-07T10:00:00Z' }] }, pullRequests: { nodes: [] } } } }
+  const { worker } = await run({ flowRepos: 'example-kites/kites' }, { now: () => now, ghGraphql: async (g, query, vars) => (query.includes('r0: repository(') ? probe : (reads.push(query), gh(g, query, vars))) })
+  const fullRead = reads.length
+  now += 29 * 60_000
+  await worker.request('deck.get', { refresh: true })
+  assert.equal(reads.length, fullRead, 'still fresh')
+  now += 2 * 60_000
+  await worker.request('deck.get', { refresh: true })
+  assert.equal(reads.length, fullRead * 2, 'old: read again')
+  await worker.deactivate()
 })

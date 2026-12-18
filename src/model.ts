@@ -94,15 +94,17 @@ export type LinkContext = {
 // GitHub
 
 /**
- * One batched query: open PRs by the author in the repos, the ones merged since `day`, and two days
- * of merged history (Activity reaches back 36 hours). Reviews carry
- * their time (approvals in Your move and Activity), checks their names (the build step), the base
- * branch its merge rule (why a merge is blocked), and the timeline who asked whom to review.
+ * One batched query: open PRs by the author in the repos, and their merges of the last two days
+ * (Activity reaches back 36 hours; today's are the merged-today list). Reviews carry their time
+ * (approvals in Your move and Activity), checks their names (the build step), the base branch its
+ * merge rule (why a merge is blocked), and the timeline who asked whom to review. Review threads
+ * are read as ids: their authors are looked up once each (threads.ts), since a comment list on
+ * every thread was most of the query's cost. The rate limit comes back with it (budget.ts).
  */
-export const PR_QUERY = `query($open:String!,$merged:String!,$history:String!){
+export const PR_QUERY = `query($open:String!,$history:String!){
  open: search(query:$open,type:ISSUE,first:60){nodes{...pr}}
- merged: search(query:$merged,type:ISSUE,first:40){nodes{...pr}}
  history: search(query:$history,type:ISSUE,first:100){nodes{...hist}}
+ rateLimit{remaining limit resetAt}
 }
 fragment pr on PullRequest{
  number title url state isDraft isInMergeQueue mergedAt updatedAt baseRefName headRefName
@@ -116,29 +118,31 @@ fragment pr on PullRequest{
  reviews(last:30){nodes{author{__typename login} state submittedAt}}
  comments(last:30){nodes{author{__typename login}}}
  timelineItems(last:10,itemTypes:[REVIEW_REQUESTED_EVENT]){nodes{... on ReviewRequestedEvent{createdAt actor{login} requestedReviewer{... on User{login} ... on Team{slug}}}}}
- reviewThreads(first:100){nodes{isResolved comments(first:1){nodes{author{__typename login}}}}}
+ reviewThreads(first:100){nodes{id isResolved}}
  commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:100){nodes{__typename ... on CheckRun{name status conclusion} ... on StatusContext{context state}}}}}}}
 }
 fragment hist on PullRequest{
  number title url state mergedAt updatedAt baseRefName
  repository{nameWithOwner}
  mergeCommit{oid}
+ latestReviews(first:10){nodes{author{login} state}}
  reviews(last:30){nodes{author{__typename login} state submittedAt}}
  comments(last:30){nodes{author{__typename login}}}
+ timelineItems(last:10,itemTypes:[REVIEW_REQUESTED_EVENT]){nodes{... on ReviewRequestedEvent{createdAt actor{login} requestedReviewer{... on User{login} ... on Team{slug}}}}}
+ reviewThreads(first:100){nodes{id isResolved}}
  commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:100){nodes{__typename ... on CheckRun{name status conclusion} ... on StatusContext{context state}}}}}}}
 }`
 
 /** GitHub refuses a search longer than this. */
 export const SEARCH_MAX = 256
 
-type Searches = { open: string; merged: string; history: string }
+type Searches = { open: string; history: string }
 
 /** The three searches for your PRs in these repositories. */
 export function prSearches(author: string, repos: string[], day: string): Searches {
   const scope = repos.map((r) => `repo:${r}`).join(' ')
   return {
     open: `is:pr is:open author:${author} ${scope}`.trim(),
-    merged: `is:pr is:merged author:${author} merged:>=${day} ${scope}`.trim(),
     history: `is:pr is:merged author:${author} merged:>=${shiftDay(day, -2)} ${scope}`.trim()
   }
 }
@@ -160,7 +164,7 @@ export function prSearchBatches(author: string, repos: string[], day: string): S
 
 /** Several answers as one, each PR once. */
 export function mergeAnswers(answers: GqlAnswer[]): GqlAnswer {
-  const join = (key: 'open' | 'merged' | 'history'): GqlNodes => {
+  const join = (key: 'open' | 'history'): GqlNodes => {
     const seen = new Set<string>()
     const nodes = answers.flatMap((a) => a.data?.[key]?.nodes ?? []).filter((n) => {
       const url = 'url' in n ? (n as GqlPr).url : ''
@@ -170,7 +174,7 @@ export function mergeAnswers(answers: GqlAnswer[]): GqlAnswer {
     })
     return { nodes }
   }
-  return { data: { open: join('open'), merged: join('merged'), history: join('history') } }
+  return { data: { open: join('open'), history: join('history') } }
 }
 
 type GqlContext = { __typename?: string; name?: string; context?: string; status?: string | null; conclusion?: string | null; state?: string | null }
@@ -197,11 +201,12 @@ export type GqlPr = {
   timelineItems?: { nodes: { createdAt?: string; actor?: { login?: string } | null; requestedReviewer?: { login?: string; slug?: string } | null }[] }
   mergeCommit?: { oid: string } | null
   baseRef?: { refUpdateRule?: { requiredApprovingReviewCount?: number | null; requiredStatusCheckContexts?: string[] | null; viewerCanPush?: boolean | null } | null } | null
-  reviewThreads?: { nodes: { isResolved: boolean; comments?: { nodes: { author: { __typename?: string; login?: string } | null }[] } }[] }
+  /** `id` from the PR query; `comments` (the first) filled in from the thread authors (threads.ts). */
+  reviewThreads?: { nodes: { id?: string; isResolved: boolean; comments?: { nodes: { author: { __typename?: string; login?: string } | null }[] } }[] }
   commits?: { nodes: { commit: { statusCheckRollup: { state: string; contexts?: { nodes: GqlContext[] } } | null } }[] }
 }
 type GqlNodes = { nodes: (GqlPr | Record<string, never>)[] }
-export type GqlAnswer = { data?: { open?: GqlNodes; merged?: GqlNodes; history?: GqlNodes } }
+export type GqlAnswer = { data?: { open?: GqlNodes; history?: GqlNodes } }
 
 const FAILED = new Set(['FAILURE', 'ERROR', 'TIMED_OUT', 'CANCELLED', 'ACTION_REQUIRED', 'STARTUP_FAILURE'])
 const PASSED = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED'])
@@ -400,23 +405,24 @@ export function mergedOf(pr: GqlPr): MergedPr {
 export function historyFromGql(answer: GqlAnswer): MergedPr[] {
   const isPr = (n: GqlPr | Record<string, never>): n is GqlPr => typeof (n as GqlPr).number === 'number'
   const seen = new Set<string>()
-  return [...(answer.data?.merged?.nodes ?? []), ...(answer.data?.history?.nodes ?? [])]
+  return (answer.data?.history?.nodes ?? [])
     .filter(isPr)
     .filter((p) => !seen.has(p.url) && !!seen.add(p.url))
     .map((p) => mergedOf(p))
     .sort((a, b) => b.mergedAt.localeCompare(a.mergedAt))
 }
 
-export function prsFromGql(answer: GqlAnswer): { open: PrCard[]; merged: MergedPr[] } {
+/**
+ * The open PR cards, and the ones merged on `today` or later: the history's merges whose UTC day is
+ * on or after it, as GitHub's `merged:>=` search reads a date. No `today`, no merged list.
+ */
+export function prsFromGql(answer: GqlAnswer, today?: string): { open: PrCard[]; merged: MergedPr[] } {
   const isPr = (n: GqlPr | Record<string, never>): n is GqlPr => typeof (n as GqlPr).number === 'number'
   const open = (answer.data?.open?.nodes ?? [])
     .filter(isPr)
     .map((pr) => toPrCard(pr))
     .sort((a, b) => prRank(a) - prRank(b) || b.updatedAt.localeCompare(a.updatedAt))
-  const merged = (answer.data?.merged?.nodes ?? [])
-    .filter(isPr)
-    .map((pr) => mergedOf(pr))
-    .sort((a, b) => b.mergedAt.localeCompare(a.mergedAt))
+  const merged = today ? historyFromGql(answer).filter((m) => m.mergedAt.slice(0, 10) >= today) : []
   return { open, merged }
 }
 
@@ -450,7 +456,7 @@ export type DeckInput = {
 }
 
 export function buildDeck(input: DeckInput): Deck {
-  const fromGh = input.gh ? prsFromGql(input.gh) : { open: [], merged: [] }
+  const fromGh = input.gh ? prsFromGql(input.gh, input.today) : { open: [], merged: [] }
   const prs = fromGh.open
   const people = input.people ?? {}
   const flows = input.flows ?? []

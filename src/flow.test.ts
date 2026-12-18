@@ -2,7 +2,7 @@
 // ticket once landed work is counted, nested specs, blocking order, and the fetch's paging. A made-up
 // kite shop again: no real repository, issue or person.
 import { assert, test } from 'orca/testing'
-import { blockingOrder, CANONICAL, parseFlow, parseTriageLabels, readFlow, toFlowPr, type Ticket } from './flow'
+import { blockingOrder, CANONICAL, parseFlow, parseTriageLabels, readFlow, toFlowPr, type Ticket, flowProbeQuery, flowSignatures } from './flow'
 import { issue, pull, raw, REPO } from './fixtures/flow'
 
 const flow = parseFlow(raw)
@@ -122,4 +122,24 @@ test('readFlow pages through open issues, batches sub-issues and reads the label
   assert.equal(parseFlow(got).roles.readyForAgent, 'afk')
   await assert.rejects(readFlow(async () => ({ errors: [{ message: 'Could not resolve to a Repository' }] }), REPO), /Could not resolve/)
   await assert.rejects(readFlow(gql, 'no-slash'), /owner\/name/)
+})
+
+test('the change check: one cheap query for every flow repository, and a signature per repository', () => {
+  const q = flowProbeQuery(['example-kites/kites', 'example-kites/infra'])
+  assert.match(q, /rateLimit\{remaining limit resetAt\}/)
+  assert.match(q, /r0: repository\(owner:"example-kites",name:"kites"\)/)
+  assert.match(q, /r1: repository\(owner:"example-kites",name:"infra"\)/)
+  assert.match(q, /issues\(first:1,orderBy:\{field:UPDATED_AT,direction:DESC\}\)/)
+  assert.match(q, /pullRequests\(first:1,orderBy:\{field:UPDATED_AT,direction:DESC\}\)/)
+  assert.match(q, /object\(expression:"HEAD:docs\/agents\/triage-labels\.md"\)\{oid\}/)
+  assert.throws(() => flowProbeQuery(['not a repo']))
+
+  const repo = (issue: string, pull: string, oid: string | null) => ({ defaultBranchRef: { name: 'main' }, labelsMd: oid ? { oid } : null, issues: { nodes: [{ updatedAt: issue }] }, pullRequests: { nodes: [{ updatedAt: pull }] } })
+  const a = flowSignatures(['example-kites/kites', 'example-kites/infra'], { data: { r0: repo('2030-06-07T10:00:00Z', '2030-06-07T09:00:00Z', 'abc'), r1: null } })
+  assert.equal(typeof a['example-kites/kites'], 'string')
+  assert.equal(a['example-kites/infra'], null, 'a repository GitHub did not answer for has no signature')
+  const same = flowSignatures(['example-kites/kites'], { data: { r0: repo('2030-06-07T10:00:00Z', '2030-06-07T09:00:00Z', 'abc') } })
+  assert.equal(same['example-kites/kites'], a['example-kites/kites'])
+  for (const changed of [repo('2030-06-07T10:05:00Z', '2030-06-07T09:00:00Z', 'abc'), repo('2030-06-07T10:00:00Z', '2030-06-07T09:05:00Z', 'abc'), repo('2030-06-07T10:00:00Z', '2030-06-07T09:00:00Z', 'def')])
+    assert.notEqual(flowSignatures(['example-kites/kites'], { data: { r0: changed } })['example-kites/kites'], a['example-kites/kites'])
 })

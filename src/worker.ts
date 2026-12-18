@@ -2,10 +2,13 @@
 // It reads two sources through gh, both read-only, and keeps the deck current. An empty setting is
 // filled in from this computer (detect.ts: your login from gh, repositories from Orca's projects), and
 // a source with nothing set or found is off, never read or reported as an error:
-//   - your PRs (`githubAuthor` and `repos`): one batched `gh api graphql` call (open, merged today,
-//     and the two days before), every `ghMinutes` and on a manual refresh;
+//   - your PRs (`githubAuthor` and `repos`): one batched `gh api graphql` call (open, and merged in
+//     the last two days), every `ghMinutes` and on a manual refresh; review-thread authors are looked
+//     up once per thread and kept (threads.ts);
 //   - the Pocock flow (`flowRepos`): each repository's specs, tickets and PRs (flow.ts), on the same
-//     timer, right after your PRs.
+//     timer, right after your PRs, read again only when a cheap change check says it changed.
+// Every read spends the user's GitHub points, so none starts while the budget is paused (budget.ts):
+// a low hour, or GitHub refusing for its rate limit. The deck keeps the last read and says until when.
 // Each rebuild is posted to open panels and editors as `deck.changed`, cached in orca.storage (trimmed
 // to Orca's size limit, store.ts; a refused write is logged and the deck carries on), and
 // summarised in the status bar item (which also keeps this worker running). The worker keeps the
@@ -18,9 +21,11 @@ import { homedir } from 'node:os'
 import { access } from 'node:fs/promises'
 import { delimiter, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { parseFlow, readFlow, type Flow } from './flow'
+import { flowProbeQuery, flowSignatures, parseFlow, readFlow, type Flow } from './flow'
+import { afterAnswer, afterError, OPEN, paused, pausedMessage, rateLimitOf, type Budget } from './budget'
+import { authorsFromAnswer, knownAuthors, LOOKUP_MAX, pruneAuthors, threadAuthorQuery, unknownThreadIds, withThreadAuthors, type ThreadAuthors } from './threads'
 import { effective, NOTHING, repoFromRemotes, type Detected, type Effective } from './detect'
-import { buildDeck, mergeAnswers, PR_QUERY, prSearchBatches, prsFromGql, statusText, type Deck, type GqlAnswer, type LinkContext, type SourceError } from './model'
+import { buildDeck, historyFromGql, mergeAnswers, PR_QUERY, prSearchBatches, prsFromGql, statusText, type Deck, type GqlAnswer, type LinkContext, type SourceError } from './model'
 import { diffPrs, FEED_HOURS, snapPrs, type PrSnap, type StoredEvent } from './events'
 import { parsePeople } from './prs'
 import { bytesOf, fitHistory, fits, fitSources } from './store'
@@ -178,6 +183,11 @@ const SOURCES_KEY = 'sources'
 const HISTORY_KEY = 'history'
 const DECK_VERSION = 8
 
+/** A flow read older than this is read again even when the change check sees nothing new. */
+const FLOW_MAX_AGE = 30 * 60_000
+/** Where the budget's pause shows on the deck (a GitHub source, so the PR source reads not ok). */
+const BUDGET_SOURCE = 'github budget'
+
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error)).slice(0, 300)
 
 let teardown: (() => void) | undefined
@@ -193,6 +203,11 @@ export function createActivate(deps: Deps) {
     }
 
     const sources: Sources = { gh: null, ghAt: null, flows: [], flowAt: null }
+    let budget: Budget = OPEN
+    // Review-thread authors seen so far (threads.ts), seeded from the stored answer.
+    let authors: ThreadAuthors = new Map()
+    // Each flow repository's last full read, with the change-check signature it was read at.
+    const flowReads = new Map<string, { sig: string | null; at: number; flow: Flow }>()
     let history: History = { prs: null, events: [] }
     const errors = new Map<string, string>()
     // What an empty setting stands for, found again on every refresh (detect.ts).
@@ -212,6 +227,7 @@ export function createActivate(deps: Deps) {
           if (old && typeof old === 'object' && old.gh && typeof old.gh === 'object') {
             sources.gh = old.gh
             sources.ghAt = typeof old.ghAt === 'number' ? old.ghAt : null
+            authors = knownAuthors(old.gh)
           }
         })
         .catch(() => undefined),
@@ -312,19 +328,30 @@ export function createActivate(deps: Deps) {
         for (const vars of prSearchBatches(e.author, e.repos, deps.today())) {
           const part = (await deps.ghGraphql(s.ghPath, PR_QUERY, vars)) as GqlAnswer & { errors?: { message: string }[] }
           if (!part?.data) throw new Error(part?.errors?.[0]?.message ?? 'gh returned no data')
+          budget = afterAnswer(budget, rateLimitOf(part), deps.now())
           parts.push(part)
         }
-        const answer = parts.length === 1 ? parts[0] : mergeAnswers(parts)
+        let answer = mergeAnswers(parts)
+        // The authors of threads not seen before, 100 to a lookup; the rest are kept from earlier reads.
+        const missing = unknownThreadIds(answer, authors)
+        for (let i = 0; i < missing.length; i += LOOKUP_MAX) {
+          const ids = missing.slice(i, i + LOOKUP_MAX)
+          for (const [id, author] of authorsFromAnswer(await deps.ghGraphql(s.ghPath, threadAuthorQuery(ids), {}), ids)) authors.set(id, author)
+        }
+        answer = withThreadAuthors(answer, authors)
+        authors = pruneAuthors(authors, answer)
         sources.gh = answer
         sources.ghAt = deps.now()
-        // What changed on the PRs since the last read joins Activity; a merge is its own event.
-        const { open, merged } = prsFromGql(answer)
+        // What changed on the PRs since the last read joins Activity; a merge is its own event (any in
+        // the two-day history, so one just before midnight is not taken for a close).
+        const { open } = prsFromGql(answer)
         const snap = snapPrs(open)
-        history.events = pruneHistory([...history.events, ...diffPrs(history.prs, snap, merged.map((m) => m.url), deps.now())], deps.now())
+        history.events = pruneHistory([...history.events, ...diffPrs(history.prs, snap, historyFromGql(answer).map((m) => m.url), deps.now())], deps.now())
         history.prs = snap
         errors.delete('github')
       } catch (error) {
         errors.set('github', message(error))
+        budget = afterError(budget, message(error), deps.now())
       }
     }
 
@@ -338,18 +365,40 @@ export function createActivate(deps: Deps) {
         return
       }
       const gql = (query: string, vars: Record<string, string>) => deps.ghGraphql(s.ghPath, query, vars)
+      // The change check first: a repository is read in full only when it changed or its read is old.
+      let sigs: Record<string, string | null> = {}
+      try {
+        const probe = await gql(flowProbeQuery(repos), {})
+        budget = afterAnswer(budget, rateLimitOf(probe), deps.now())
+        sigs = flowSignatures(repos, probe)
+      } catch (error) {
+        // Without it every repository is read in full, unless GitHub refused for its rate limit.
+        budget = afterError(budget, message(error), deps.now())
+        if (paused(budget, deps.now())) return
+      }
       const flows: Flow[] = []
       for (const repo of repos) {
+        const kept = flowReads.get(repo)
+        const sig = sigs[repo] ?? null
+        if (kept && sig !== null && kept.sig === sig && deps.now() - kept.at < FLOW_MAX_AGE) {
+          flows.push(kept.flow)
+          continue
+        }
         try {
-          flows.push(parseFlow(await readFlow(gql, repo)))
+          if (paused(budget, deps.now())) throw new Error(pausedMessage(budget))
+          const flow = parseFlow(await readFlow(gql, repo))
+          flowReads.set(repo, { sig, at: deps.now(), flow })
+          flows.push(flow)
           errors.delete(`flow ${repo}`)
         } catch (error) {
           errors.set(`flow ${repo}`, message(error))
+          budget = afterError(budget, message(error), deps.now())
           // Keep the last good read of a repository that failed this time.
-          const old = sources.flows.find((f) => f.repo === repo)
+          const old = kept?.flow ?? sources.flows.find((f) => f.repo === repo)
           if (old) flows.push(old)
         }
       }
+      for (const repo of [...flowReads.keys()]) if (!repos.includes(repo)) flowReads.delete(repo)
       sources.flows = flows
       sources.flowAt = deps.now()
     }
@@ -380,8 +429,12 @@ export function createActivate(deps: Deps) {
     }
     const refresh = serial(async () => {
       await detect(await settings())
+      // Paused: no read at all, from any trigger; the deck keeps the last read and says until when.
+      if (paused(budget, deps.now())) return void errors.set(BUDGET_SOURCE, pausedMessage(budget))
       await loadGh()
       await loadFlow()
+      if (paused(budget, deps.now())) errors.set(BUDGET_SOURCE, pausedMessage(budget))
+      else errors.delete(BUDGET_SOURCE)
     })
     const quietly = (p: Promise<unknown>) => void p.catch((e) => orca.log(`refresh failed: ${message(e)}`))
 

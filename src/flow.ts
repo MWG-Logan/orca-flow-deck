@@ -405,6 +405,36 @@ export function pullsQuery(first: boolean): string {
   merged: pullRequests(states:MERGED,first:100,orderBy:{field:UPDATED_AT,direction:DESC}${first ? '' : ',after:$after'}){pageInfo{hasNextPage endCursor} nodes{${PULL_FIELDS}}}}}`
 }
 
+/**
+ * The change check: one cheap query for every flow repository (about a point in all), read before
+ * the full read (many pages, and sub-issues at about 40 points for 20 specs). Each repository's
+ * most recently updated issue and PR (any state: closing or merging updates it), its triage label
+ * file and its default branch. The worker reads a repository again only when this changes, or when
+ * its last read is old (a change GitHub does not date, such as a sub-issue linked, still lands).
+ */
+export function flowProbeQuery(repos: string[]): string {
+  const parts = repos.map((repo, i) => {
+    const [owner, name, extra] = repo.split('/')
+    if (!owner || !name || extra !== undefined || !/^[\w.-]+$/.test(owner) || !/^[\w.-]+$/.test(name)) throw new Error(`not owner/name: ${repo}`)
+    return `r${i}: repository(owner:${JSON.stringify(owner)},name:${JSON.stringify(name)}){defaultBranchRef{name} labelsMd: object(expression:"HEAD:docs/agents/triage-labels.md"){oid} issues(first:1,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{updatedAt}} pullRequests(first:1,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{updatedAt}}}`
+  })
+  return `query{rateLimit{remaining limit resetAt}\n${parts.join('\n')}}`
+}
+
+type Probe = { defaultBranchRef?: { name?: string } | null; labelsMd?: { oid?: string } | null; issues?: { nodes?: { updatedAt?: string }[] }; pullRequests?: { nodes?: { updatedAt?: string }[] } }
+
+/** Each repository's signature from the change check; null for one GitHub did not answer for. */
+export function flowSignatures(repos: string[], answer: unknown): Record<string, string | null> {
+  const data = (answer as { data?: Record<string, Probe | null> } | null)?.data ?? {}
+  return Object.fromEntries(
+    repos.map((repo, i) => {
+      const r = data[`r${i}`]
+      if (!r) return [repo, null]
+      return [repo, JSON.stringify([r.defaultBranchRef?.name ?? null, r.labelsMd?.oid ?? null, r.issues?.nodes?.[0]?.updatedAt ?? null, r.pullRequests?.nodes?.[0]?.updatedAt ?? null])]
+    })
+  )
+}
+
 export type Graphql = (query: string, vars: Record<string, string>) => Promise<unknown>
 
 type Answer<T> = { data?: { repository?: T | null }; errors?: { message?: string }[] }
