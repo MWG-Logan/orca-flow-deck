@@ -2,6 +2,7 @@
   "name": "flow-deck",
   "version": "1.0.0",
   "private": true,
+  "license": "MIT",
   "description": "Development tools only: the plugin itself needs no packages.",
   "type": "module",
   "scripts": {
