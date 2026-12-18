@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "flow-deck",
   "name": "Flow Deck",
-  "version": "0.1.0",
-  "description": "One page for your GitHub work: a rail with every piece of work, Your move built from your open PRs and the Pocock flow with one button each, and Activity. Opening a piece of work shows its path to done: a spec's tickets in blocking order, or the PRs of a stack. An empty setting is filled in from gh's sign-in and Orca's projects. The deck only reads; it never merges, comments or writes to a repo.",
+  "version": "0.2.0",
+  "description": "One page for your GitHub work: a rail with every piece of work, Your move built from your open PRs and the Pocock flow with one button each, and Activity. Opening a piece of work shows its path to done: a spec's tickets in blocking order, or the PRs of a stack. An empty setting is filled in from gh's sign-in and Orca's projects. A PR waiting for review can ask for one from its row: a Copilot review at Adaptive effort, or a new Orca workspace on its branch with an agent you pick. Otherwise the deck only reads; it never merges, comments or writes to a repo.",
   "engines": {
     "orca": ">=1.4.259"
   },
@@ -81,6 +81,21 @@
         "description": "A name found on your PATH, or a full path.",
         "type": "string",
         "default": "gh"
+      },
+      {
+        "key": "orcaPath",
+        "title": "orca command",
+        "description": "For the agent review's list of installed agents. A name found on your PATH, or a full path.",
+        "type": "string",
+        "default": "orca"
+      },
+      {
+        "key": "agentReviewPrompt",
+        "title": "Agent review prompt",
+        "description": "Optional. What an agent review is told. {url}, {repo}, {number}, {title}, {head} and {base} are filled in. Empty: review the PR in its new workspace and report back there, without pushing, commenting, approving or merging.",
+        "type": "string",
+        "multiline": true,
+        "default": ""
       }
     ],
     "customEditors": [
@@ -104,6 +119,12 @@
     },
     {
       "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:create"
+    },
+    {
+      "kind": "agent:launch"
     }
   ],
   "license": "MIT"

@@ -14,8 +14,10 @@
 // summarised in the status bar item (which also keeps this worker running). The worker keeps the
 // last PR snapshot, so the changes between two reads (checks went green, a review came in) become
 // Activity (events.ts).
-// Nothing here writes to GitHub or to any file: the only action is Copy, which puts a Your move
-// command on the clipboard for you to run.
+// Nothing here changes a repository's code or any file. The actions are Copy (a Your move command on
+// the clipboard), and, on a PR waiting for review, asking for one: a Copilot review at Adaptive
+// effort (`gh api … copilot-code-review`), or a new Orca workspace on the PR's branch with an agent
+// you pick and a review prompt.
 import { execFile, spawn } from 'node:child_process'
 import { homedir } from 'node:os'
 import { access } from 'node:fs/promises'
@@ -36,6 +38,10 @@ export type Deps = {
   ghGraphql(ghPath: string, query: string, vars: Record<string, string>): Promise<unknown>
   /** Puts text on the clipboard with the system's own tool: the sandboxed frame has no reliable DOM clipboard. */
   copy(text: string): Promise<void>
+  /** Runs gh with these arguments and returns what it printed. */
+  ghRun(ghPath: string, args: string[]): Promise<string>
+  /** The agent CLIs Orca finds installed (`orca agent installed`); plugins have no host call for it. */
+  orcaAgents(orcaPath: string): Promise<AgentChoice[]>
   /** The login `gh` is signed in as (`gh api user`). */
   ghLogin(ghPath: string): Promise<string>
   /** A checkout's remote URLs, as `git config --get-regexp ^remote\..*\.url$` prints them. */
@@ -90,6 +96,8 @@ const realDeps: Deps = {
     return JSON.parse(await run(gh, args, 30_000))
   },
   ghLogin: async (gh) => (await run(gh, ['api', 'user', '--jq', '.login'], 15_000)).trim(),
+  ghRun: (gh, args) => run(gh, args, 30_000),
+  orcaAgents: async (orcaPath) => agentsFrom(JSON.parse(await run(orcaPath, ['agent', 'installed', '--json'], 20_000))),
   gitRemotes: (dir) => run('git', ['-C', dir, 'config', '--get-regexp', '^remote\\..*\\.url$'], 10_000).catch(() => ''),
   isFile: (path) => access(path).then(() => true, () => false),
   copy: async (text) => {
@@ -118,7 +126,9 @@ export const DEFAULTS = {
   flowRepos: '',
   people: '',
   ghMinutes: 3,
-  ghPath: 'gh'
+  ghPath: 'gh',
+  orcaPath: 'orca',
+  agentReviewPrompt: ''
 }
 export type Settings = typeof DEFAULTS
 
@@ -136,6 +146,7 @@ export function resolveSettings(raw: Partial<Record<keyof Settings, unknown>>): 
     if (value !== undefined && value !== null && value !== '') (s as Record<string, unknown>)[key] = value
   }
   s.ghPath = expand(s.ghPath)
+  s.orcaPath = expand(s.orcaPath)
   s.githubAuthor = s.githubAuthor.trim().replace(/^@/, '')
   return s
 }
@@ -156,6 +167,27 @@ export function sourcesOn(s: Settings, found: Detected = NOTHING): { github: boo
 /** What the settings say about your setup, for the model. */
 export function contextOf(s: Settings, found: Detected = NOTHING): LinkContext {
   return { repos: effectiveOf(s, found).repos }
+}
+
+export type AgentChoice = { id: string; name: string; default: boolean }
+
+/** `orca agent installed --json` -> the agents, the default first. */
+export function agentsFrom(answer: unknown): AgentChoice[] {
+  const rows = ((answer as { result?: { agents?: unknown } })?.result?.agents ?? []) as Partial<AgentChoice>[]
+  const agents = (Array.isArray(rows) ? rows : [])
+    .filter((a) => typeof a?.id === 'string' && a.id)
+    .map((a) => ({ id: a.id as string, name: typeof a.name === 'string' && a.name ? a.name : (a.id as string), default: a.default === true }))
+  return agents.sort((a, b) => Number(b.default) - Number(a.default))
+}
+
+/** What an agent review is told when the setting is empty. */
+export const REVIEW_PROMPT =
+  'Review pull request {url} ({repo}#{number}, "{title}"). This workspace is a new branch started from its branch, {head}. Read the PR description and the diff against {base}, then report what you find here, most severe first. Do not push, comment on GitHub, approve or merge.'
+
+/** The review prompt with {url}, {repo}, {number}, {title}, {head} and {base} filled in. */
+export function reviewPrompt(template: string, pr: { url: string; repo: string; number: number; title: string; head: string; base: string }): string {
+  const fill: Record<string, string> = { url: pr.url, repo: pr.repo, number: String(pr.number), title: pr.title, head: pr.head, base: pr.base }
+  return (template.trim() || REVIEW_PROMPT).replace(/\{(url|repo|number|title|head|base)\}/g, (_, k: string) => fill[k])
 }
 
 /** The file setup-matt-pocock-skills writes: a checkout that has it runs the flow. */
@@ -212,6 +244,10 @@ export function createActivate(deps: Deps) {
     const errors = new Map<string, string>()
     // What an empty setting stands for, found again on every refresh (detect.ts).
     let found: Detected = NOTHING
+    // The Orca project of each repository found, for an agent review's new workspace.
+    const projects = new Map<string, string>()
+    // The installed agents, asked once until Orca answers.
+    let agents: AgentChoice[] | null = null
     // gh's login only changes with `gh auth`: asked once per gh command until it answers.
     const logins = new Map<string, string>()
     // The last deck built: what panels get, whether or not storage took it.
@@ -267,14 +303,16 @@ export function createActivate(deps: Deps) {
         login = await deps.ghLogin(s.ghPath).then((l) => l.trim().replace(/^@/, '') || null, () => null)
         if (login) logins.set(s.ghPath, login)
       }
-      const listed = (await orca.host.call('project.list', undefined).catch(() => null)) as { projects?: { kind: string; path: string; hostId: string | null; hidden?: boolean }[] } | null
+      const listed = (await orca.host.call('project.list', undefined).catch(() => null)) as { projects?: { id: string; kind: string; path: string; hostId: string | null; hidden?: boolean }[] } | null
       const local = (listed?.projects ?? []).filter((p) => p.kind === 'git' && !p.hidden && (p.hostId === 'local' || p.hostId === null) && p.path)
       const rows = await Promise.all(
         local.map(async (p) => {
           const repo = repoFromRemotes(await deps.gitRemotes(p.path).catch(() => ''))
-          return { repo, flow: !!repo && (await deps.isFile(join(p.path, FLOW_MARK)).catch(() => false)) }
+          return { repo, projectId: p.id, flow: !!repo && (await deps.isFile(join(p.path, FLOW_MARK)).catch(() => false)) }
         })
       )
+      projects.clear()
+      for (const r of rows) if (r.repo && r.projectId && !projects.has(r.repo)) projects.set(r.repo, r.projectId)
       const repos = [...new Set(rows.flatMap((r) => (r.repo ? [r.repo] : [])))]
       const flowRepos = [...new Set(rows.flatMap((r) => (r.repo && r.flow ? [r.repo] : [])))]
       found = { login, repos, flowRepos }
@@ -455,8 +493,10 @@ export function createActivate(deps: Deps) {
       return (first ??= refresh())
     })
 
-    // The one action: a Your move command onto the clipboard.
+    // A Your move action: copy a command, or ask for a review of one of your PRs.
     orca.panels.handle('deck.act', async (input) => {
+      if (input?.kind === 'copilotReview') return copilotReview(input.url)
+      if (input?.kind === 'agentReview') return agentReview(input.url, input.agent)
       if (input?.kind !== 'copy') return { ok: false, message: 'Unknown action' }
       try {
         await deps.copy(String(input.text ?? ''))
@@ -465,6 +505,56 @@ export function createActivate(deps: Deps) {
         return { ok: false, message: `Copy failed: ${message(error)}` }
       }
     })
+
+    orca.panels.handle('deck.agents', async () => {
+      if (agents?.length) return { agents }
+      const s = await settings()
+      try {
+        agents = await deps.orcaAgents(s.orcaPath)
+        return { agents }
+      } catch (error) {
+        orca.log(`orca agent installed: ${message(error)}`)
+        return { agents: [], message: `Could not list Orca's agents: ${message(error)}` }
+      }
+    })
+
+    /** One of your open PRs on the deck, by its URL. */
+    const prByUrl = (url: unknown) => (typeof url === 'string' ? latest?.prs.find((p) => p.url === url) : undefined)
+
+    async function copilotReview(url: unknown): Promise<{ ok: boolean; message: string }> {
+      const pr = prByUrl(url)
+      if (!pr) return { ok: false, message: 'That PR is no longer on the deck' }
+      const s = await settings()
+      try {
+        await deps.ghRun(s.ghPath, ['api', '-X', 'POST', `repos/${pr.repo}/pulls/${pr.number}/copilot-code-review`, '-f', 'review_effort=adaptive'])
+        return { ok: true, message: `Copilot review (Adaptive) requested on #${pr.number}` }
+      } catch (error) {
+        return { ok: false, message: `Copilot review not requested: ${message(error)}` }
+      }
+    }
+
+    async function agentReview(url: unknown, agent: unknown): Promise<{ ok: boolean; message: string }> {
+      const pr = prByUrl(url)
+      if (!pr) return { ok: false, message: 'That PR is no longer on the deck' }
+      if (typeof agent !== 'string' || !/^[\w.-]{1,40}$/.test(agent)) return { ok: false, message: 'Pick an agent' }
+      const projectId = projects.get(pr.repo)
+      if (!projectId) return { ok: false, message: `${pr.repo} is not a project in Orca: add it to start an agent review` }
+      const s = await settings()
+      const name = `review-${pr.repo.split('/')[1]}-${pr.number}`
+      try {
+        await orca.host.call('workspace.create', {
+          projectId,
+          name,
+          ...(pr.head ? { baseBranch: `origin/${pr.head}` } : {}),
+          agent,
+          prompt: reviewPrompt(s.agentReviewPrompt, pr)
+        })
+        const label = agents?.find((a) => a.id === agent)?.name ?? agent
+        return { ok: true, message: `${label} is reviewing #${pr.number} in workspace ${name}` }
+      } catch (error) {
+        return { ok: false, message: `Agent review not started: ${message(error)}` }
+      }
+    }
 
     orca.commands.register('flow-deck.refresh', async () => {
       const deck = await refresh()

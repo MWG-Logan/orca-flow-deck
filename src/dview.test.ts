@@ -2,7 +2,7 @@
 // (fixtures/github.ts ghMonday). The flow's plates are covered in flowview.test.ts.
 import { assert, test } from 'orca/testing'
 import { DECK_CSS, freshView, renderDeck } from './deck-html'
-import { age, ago, shortChip } from './d-html'
+import { age, ago, reviewMenu, shortChip } from './d-html'
 import { plateColor, railMove, repoOfPlate, workdays } from './dview'
 import { ghMonday, ME, prUrl, REPOS } from './fixtures/github'
 import { buildDeck, type DeckInput } from './model'
@@ -125,4 +125,27 @@ test('the repository of a plate, from its id', () => {
   assert.equal(repoOfPlate('flow:example-kites/kites#100'), 'example-kites/kites')
   assert.equal(repoOfPlate('flow:example-kites/kites'), 'example-kites/kites')
   assert.equal(repoOfPlate('other'), null)
+})
+
+test('a Request review row gets a ▾ menu: Copilot at Adaptive effort, or an agent picked from Orca\'s list', () => {
+  const merge = d.moves.find((m) => m.kind === 'merge')!
+  const url = prUrl('kites#289')
+  const review = { ...merge, id: `review:${url}`, kind: 'review' as const, verb: 'Request review', action: { kind: 'open' as const, url } }
+  const withReview = { ...deck, d: { ...d, moves: [review, merge] } }
+
+  const closed = renderDeck(withReview, NOW, freshView())
+  assert.equal((closed.match(/data-revmenu=/g) ?? []).length, 1, 'only the review row has the menu')
+  assert.match(closed, /aria-expanded="false"/)
+  assert.equal(closed.includes('data-copilot='), false)
+
+  const asking = renderDeck(withReview, NOW, { ...freshView(), menu: review.id })
+  assert.match(asking, new RegExp(`data-copilot="${url}">Request Copilot review \\(Adaptive\\)</button>`))
+  assert.match(asking, /Listing Orca's agents…/)
+
+  const agents = [{ id: 'claude', name: 'Claude' }, { id: 'codex', name: 'Codex' }]
+  const picked = reviewMenu(review, { ...freshView(), agents, agent: 'codex' })
+  assert.match(picked, /<option value="claude">Claude<\/option><option value="codex" selected>Codex<\/option>/)
+  assert.match(picked, new RegExp(`data-agentreview="${url}">Start agent review</button>`))
+  assert.match(reviewMenu(review, { ...freshView(), agents }), /<option value="claude" selected>/, 'the first listed until one is picked')
+  assert.match(reviewMenu(review, { ...freshView(), agents: [], agentsNote: 'orca: no runtime' }), /orca: no runtime/)
 })

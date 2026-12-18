@@ -5,7 +5,7 @@ import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { raw as flowRaw } from './fixtures/flow'
 import { ghSmall, prUrl } from './fixtures/github'
 import { specPlateId } from './flowview'
-import { createActivate, deactivate, DEFAULTS, resolveSettings, sourcesOn, toolEnv, type Deps } from './worker'
+import { agentsFrom, createActivate, deactivate, DEFAULTS, resolveSettings, reviewPrompt, REVIEW_PROMPT, sourcesOn, toolEnv, type Deps } from './worker'
 
 /** Everything on. */
 const SETTINGS = {
@@ -35,6 +35,10 @@ function rig(overrides: Partial<Deps> = {}): Rig {
     },
     gitRemotes: async () => '',
     isFile: async () => false,
+    ghRun: async () => {
+      throw new Error('gh run not expected')
+    },
+    orcaAgents: async () => [],
     now: () => 1_000,
     today: () => '2030-06-07',
     debounceMs: 1,
@@ -248,9 +252,9 @@ test('the manifest declares every setting with the worker\'s own default, and no
   assert.deepEqual(sourcesOn(resolveSettings({})), { github: false, flow: false })
 })
 
-test('the manifest asks for storage, settings and reading the workspace list: no terminals, no writes', () => {
+test('the manifest asks for storage, settings, the workspace list, and creating a workspace with an agent for a review: no terminals', () => {
   const manifest = JSON.parse(readFileSync(new URL('../orca-plugin.json', import.meta.url), 'utf8')) as { capabilities: { kind: string }[] }
-  assert.deepEqual(manifest.capabilities.map((c) => c.kind).sort(), ['settings:own', 'storage:own', 'workspace:read'])
+  assert.deepEqual(manifest.capabilities.map((c) => c.kind).sort(), ['agent:launch', 'settings:own', 'storage:own', 'workspace:create', 'workspace:read'])
 })
 
 // --- what an empty setting stands for (detect.ts) --------------------------------------------------
@@ -593,4 +597,95 @@ test('a flow read that failed and is then kept unchanged no longer shows its old
   const kept = await worker.request('deck.get', { refresh: true })
   assert.deepEqual(kept.errors, [])
   await worker.deactivate()
+})
+
+// --- review actions -------------------------------------------------------------------------------
+
+test('Request Copilot review asks GitHub for an Adaptive-effort Copilot review of that PR, and says why when it cannot', async () => {
+  const runs: string[][] = []
+  let refuse = false
+  const r = rig({
+    ghRun: async (gh, args) => {
+      runs.push([gh, ...args])
+      if (refuse) throw new Error('gh: A Copilot review is already pending (HTTP 409)')
+      return '{}'
+    }
+  })
+  const worker = await mountWorker({ default: createActivate(r.deps), deactivate }, { host: hostWithStatusBar() })
+  const deck = await worker.request('deck.get', {})
+  const pr = deck.prs[0]
+  const out = await worker.request('deck.act', { kind: 'copilotReview', url: pr.url })
+  assert.equal(out.ok, true)
+  assert.deepEqual(runs, [['gh', 'api', '-X', 'POST', `repos/${pr.repo}/pulls/${pr.number}/copilot-code-review`, '-f', 'review_effort=adaptive']])
+
+  refuse = true
+  const again = await worker.request('deck.act', { kind: 'copilotReview', url: pr.url })
+  assert.equal(again.ok, false)
+  assert.match(again.message, /already pending \(HTTP 409\)/)
+
+  const gone = await worker.request('deck.act', { kind: 'copilotReview', url: 'https://github.com/someone/else/pull/1' })
+  assert.equal(gone.ok, false)
+  assert.equal(runs.length, 2, 'a PR not on the deck is never asked about')
+  await worker.deactivate()
+})
+
+test('Start agent review creates a workspace on the PR branch in its Orca project, with the picked agent and the review prompt', async () => {
+  const r = rig({
+    ...detecting,
+    ghGraphql: async (gh, query, vars) => (query.includes('search(query:$open') ? scoped(vars) : flowGh()(gh, query, vars)),
+    orcaAgents: async () => [
+      { id: 'claude', name: 'Claude', default: true },
+      { id: 'codex', name: 'Codex', default: false }
+    ]
+  })
+  const host = mockHost({ results: { 'statusBar.update': { ok: true }, 'project.list': PROJECTS, 'workspace.create': { workspaceId: 'w9' } }, settings: {} })
+  const worker = await mountWorker({ default: createActivate(r.deps), deactivate }, { host })
+  const deck = await worker.request('deck.get', { refresh: true })
+  const listed = await worker.request('deck.agents')
+  assert.deepEqual(listed.agents.map((a) => a.id), ['claude', 'codex'])
+
+  const pr = deck.prs.find((p) => p.repo === 'example-kites/infra')!
+  const out = await worker.request('deck.act', { kind: 'agentReview', url: pr.url, agent: 'codex' })
+  assert.equal(out.ok, true)
+  assert.equal(out.message, `Codex is reviewing #${pr.number} in workspace review-infra-${pr.number}`)
+  assert.deepEqual(host.callsOf('workspace.create'), [
+    { projectId: 'p2', name: `review-infra-${pr.number}`, baseBranch: `origin/${pr.head}`, agent: 'codex', prompt: reviewPrompt('', pr) }
+  ])
+
+  const odd = await worker.request('deck.act', { kind: 'agentReview', url: pr.url, agent: 'codex; rm -rf /' })
+  assert.equal(odd.ok, false)
+  assert.equal(host.callsOf('workspace.create').length, 1)
+  await worker.deactivate()
+})
+
+test('an agent review needs the repository to be an Orca project, and the agent list says why it is empty', async () => {
+  const r = rig({
+    orcaAgents: async () => {
+      throw new Error('orca: no runtime')
+    }
+  })
+  const host = mockHost({ results: { 'statusBar.update': { ok: true }, 'workspace.create': { workspaceId: 'w9' } }, settings: SETTINGS as never })
+  const worker = await mountWorker({ default: createActivate(r.deps), deactivate }, { host })
+  const deck = await worker.request('deck.get', {})
+  const out = await worker.request('deck.act', { kind: 'agentReview', url: deck.prs[0].url, agent: 'claude' })
+  assert.equal(out.ok, false)
+  assert.match(out.message, /is not a project in Orca/)
+  assert.equal(host.callsOf('workspace.create').length, 0)
+  const listed = await worker.request('deck.agents')
+  assert.deepEqual(listed.agents, [])
+  assert.match(listed.message ?? '', /no runtime/)
+  await worker.deactivate()
+})
+
+test('the agent list reads orca agent installed, default first, and the prompt fills in the PR', () => {
+  const answer = { ok: true, result: { agents: [{ id: 'codex', name: 'Codex', default: false }, { id: 'claude', name: 'Claude', default: true }, { name: 'no id' }] } }
+  assert.deepEqual(agentsFrom(answer), [
+    { id: 'claude', name: 'Claude', default: true },
+    { id: 'codex', name: 'Codex', default: false }
+  ])
+  assert.deepEqual(agentsFrom({ ok: false }), [])
+  const pr = { url: 'https://github.com/o/r/pull/7', repo: 'o/r', number: 7, title: 'Kites fly', head: 'pat/kites', base: 'main' }
+  assert.equal(reviewPrompt('{repo}#{number} {head}->{base} {unknown}', pr), 'o/r#7 pat/kites->main {unknown}')
+  assert.match(reviewPrompt('  ', pr), /^Review pull request https:\/\/github\.com\/o\/r\/pull\/7 \(o\/r#7, "Kites fly"\)\. This workspace is a new branch started from its branch, pat\/kites\./)
+  assert.match(REVIEW_PROMPT, /Do not push, comment on GitHub, approve or merge/)
 })

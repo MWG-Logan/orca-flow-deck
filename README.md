@@ -2,7 +2,7 @@
 
 A plugin for the Orca desktop app. It puts your open GitHub pull requests and your repositories' [Pocock flow](https://www.aihero.dev/skills) on one page, and works out from live GitHub facts which of it is waiting for *you*.
 
-It only reads: GitHub is the one source, through the `gh` you are already signed in to.
+GitHub is the one source, through the `gh` you are already signed in to. The deck only reads, with one exception you press yourself: asking for a review of one of your PRs (see [Review actions](#review-actions)).
 
 **Credit:** this plugin started as [@NullCubed](https://github.com/NullCubed)'s Orca deck for firstmate. This version keeps his page, rail and plate design, takes out firstmate and Jira, and adds the Pocock flow reader and auto-detection.
 
@@ -20,6 +20,15 @@ A **plate** is one piece of work: a spec from the flow, a repository's backlog o
 | A plate's page | The path to done. For a spec, its tickets in blocking order with their real status. For a PR plate, the PRs of the stack, bottom first. |
 
 The buttons open a PR or issue in your browser, or copy a command (such as `gh issue close`) for you to run.
+
+### Review actions
+
+A **Request review** row has a **▾** next to **Open PR**. It offers two ways to ask for a review:
+
+| Action | What it does |
+| --- | --- |
+| Request Copilot review (Adaptive) | The same as choosing Copilot with **Adaptive** effort under the PR's **Reviewers** and pressing **Request**: `gh api -X POST repos/<owner>/<repo>/pulls/<n>/copilot-code-review -f review_effort=adaptive`. GitHub's refusal (a review already pending, Copilot not enabled, Adaptive not allowed) comes back as the toast. |
+| Start agent review | Pick one of the agents Orca has installed (`orca agent installed`), and the deck creates a workspace called `review-<repo>-<n>`, a new branch started from the PR's branch, in that repository's Orca project, starting the agent with a review prompt. The agent reports back in that workspace; the default prompt tells it not to push, comment, approve or merge. Change the prompt under **Agent review prompt**. The repository has to be a project in Orca. |
 
 ## How it works
 
@@ -68,7 +77,7 @@ orca plugin install MWG-Logan/orca-flow-deck
 
 It stops to show what the plugin can access and prints the command to approve it; run that.
 
-It asks for three things: its own storage, its own settings, and reading Orca's workspace and project list (to find your repositories; it never changes them).
+It asks for five things: its own storage, its own settings, reading Orca's workspace and project list (to find your repositories), and creating a workspace and starting an agent in it (only for **Start agent review**).
 
 Open the deck from its panel in the right sidebar, or `orca plugin open mwg-logan.flow-deck`. For a full tab, open a `.flowdeck` file in Orca (`deck.flowdeck` in this repository); its text is ignored.
 
@@ -93,6 +102,8 @@ You can leave the first three empty: the deck fills them in from this computer o
 | People | PRs show GitHub logins, not names | `robin-example=Robin` |
 | GitHub refresh (minutes) | 3 | |
 | gh command | `gh` on your `PATH` | a full path |
+| orca command | `orca` on your `PATH`, for the list of installed agents | a full path |
+| Agent review prompt | Review the PR, report back in the new workspace, and don't push, comment, approve or merge. `{url}`, `{repo}`, `{number}`, `{title}`, `{head}` and `{base}` are filled in | `/code-review {url}` |
 
 The PR parts and the flow parts work on their own. With nothing set and nothing found, a source is off and is never read.
 
@@ -130,9 +141,10 @@ node scripts/render-flow.ts owner/name    # the deck's pages as HTML in render/
 
 ## What it can and cannot do to your repositories
 
-- **It cannot change them.** No code in the plugin merges, pushes, comments, approves, requests a review or edits an issue. Its GitHub calls are GraphQL queries.
+- **It changes them in one way, when you press it:** **Request Copilot review (Adaptive)** asks GitHub for a Copilot review of that PR. No code in the plugin merges, pushes, comments, approves or edits an issue, and every other GitHub call is a GraphQL query.
+- **Start agent review creates an Orca workspace** (a new branch and worktree started from the PR's branch) and starts the agent you pick there. What the agent does next is up to its prompt.
 - **It reads Orca's project list** and runs `git config` in each local project to find its GitHub remote.
-- **It writes to two places:** Orca's storage for this plugin, and your clipboard when you press Copy.
+- **It writes to two places on your computer:** Orca's storage for this plugin, and your clipboard when you press Copy.
 - **It runs as you.** Orca calls this kind of plugin a trusted worker: it is not sandboxed, and can read what you can read. It uses the sign-in `gh` already has and never reads or stores a token. Read `src/worker.ts` before you approve it.
 
 ## Known limits
@@ -153,6 +165,7 @@ On Windows 11 with Orca 1.4.310 and Node 22.23:
 Not tested yet:
 
 - This build running in Orca after approval: the panel, the buttons and the timer.
+- The review actions against live GitHub and Orca (covered by tests with stand-ins for gh and Orca).
 - macOS and Linux since the fork.
 
 ## Working on it
