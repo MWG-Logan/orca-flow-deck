@@ -81,6 +81,12 @@ button{font:inherit;color:inherit;cursor:pointer}
 .ny .why{color:var(--dim);font-size:12px;margin-top:3px;display:flex;flex-wrap:wrap;gap:4px 8px;align-items:center}
 .ny .why .sep{color:var(--line2)}
 .ny .act{display:flex;flex-direction:column;align-items:flex-end;gap:5px}
+.split{display:inline-flex}
+.split .btn:first-child{border-top-right-radius:0;border-bottom-right-radius:0}
+.split .btn.more{border-top-left-radius:0;border-bottom-left-radius:0;border-left:1px solid rgba(0,0,0,.25);padding:4px 7px}
+.revmenu{grid-column:2 / -1;display:flex;flex-wrap:wrap;gap:6px 8px;align-items:center;margin-top:8px}
+.revmenu .sep{color:var(--line2)}
+.revmenu select{font:inherit;font-size:11.5px;background:var(--panel2);color:var(--text);border:1px solid var(--line2);border-radius:7px;padding:2px 6px}
 .ny .age{font:11px var(--mono);color:var(--mute)}
 .more-x{font-size:11.5px;color:var(--mute);padding:8px 14px;border-top:1px dashed var(--line2);display:flex;gap:8px;align-items:center}
 .more-x b{color:var(--dim);font-weight:550}

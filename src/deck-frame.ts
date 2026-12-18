@@ -6,8 +6,8 @@
 // Keys: `/` finds a plate, Enter in the search opens the first match, Esc clears the search, then
 // goes back Home.
 // Links open with shell.openExternal; Copy goes to the worker (`deck.act`), which is the only side
-// that can reach the clipboard. Nothing here writes to GitHub: a move either opens a page or copies
-// a command for you to run.
+// that can reach the clipboard. A review row's ▾ menu asks the worker for a Copilot review or an
+// agent review (`deck.act` too); the agents come from `deck.agents`, asked the first time a menu opens.
 import type { OrcaFrameApi } from 'orca/frame'
 import { DECK_CSS, esc, freshView, renderDeck, type ViewState } from './deck-html'
 import type { Deck } from './model'
@@ -87,6 +87,38 @@ async function copy(text: string): Promise<void> {
   }
 }
 
+let acting = false
+
+/** Asks the worker for a review, says how it went, and closes the menu when it worked. */
+async function review(input: { kind: 'copilotReview'; url: string } | { kind: 'agentReview'; url: string; agent: string }): Promise<void> {
+  if (acting) return
+  acting = true
+  try {
+    const out = (await orca.plugin.request('deck.act', input, { timeoutMs: 60_000 })) as { ok: boolean; message: string }
+    toast(out.message, out.ok)
+    if (out.ok) {
+      view.menu = undefined
+      draw()
+    }
+  } catch (error) {
+    toast(String(error instanceof Error ? error.message : error), false)
+  } finally {
+    acting = false
+  }
+}
+
+async function loadAgents(): Promise<void> {
+  try {
+    const out = (await orca.plugin.request('deck.agents', undefined, { timeoutMs: 30_000 })) as { agents: { id: string; name: string }[]; message?: string }
+    view.agents = out.agents
+    view.agentsNote = out.message
+  } catch (error) {
+    view.agents = []
+    view.agentsNote = String(error instanceof Error ? error.message : error)
+  }
+  draw()
+}
+
 // --- plates and Home ---------------------------------------------------------------------------
 
 function openPlate(id: string): void {
@@ -139,7 +171,7 @@ function onKey(event: KeyboardEvent): void {
 
 function onClick(event: MouseEvent): void {
   const target = event.target as HTMLElement
-  if (target.closest('textarea,input')) return
+  if (target.closest('textarea,input,select')) return
   const link = target.closest<HTMLElement>('[data-url]')
   if (link) {
     event.preventDefault()
@@ -149,6 +181,21 @@ function onClick(event: MouseEvent): void {
   if (copyMove) {
     const m = current?.d.moves.find((x) => x.id === copyMove)
     if (m?.action.kind === 'copy') void copy(m.action.text)
+    return
+  }
+  const menu = target.closest<HTMLElement>('[data-revmenu]')?.dataset.revmenu
+  if (menu) {
+    view.menu = view.menu === menu ? undefined : menu
+    draw()
+    if (view.menu && !view.agents?.length) void loadAgents()
+    return
+  }
+  const copilot = target.closest<HTMLElement>('[data-copilot]')?.dataset.copilot
+  if (copilot) return void review({ kind: 'copilotReview', url: copilot })
+  const agentReview = target.closest<HTMLElement>('[data-agentreview]')?.dataset.agentreview
+  if (agentReview) {
+    const agent = view.agent && view.agents?.some((a) => a.id === view.agent) ? view.agent : view.agents?.[0]?.id
+    if (agent) void review({ kind: 'agentReview', url: agentReview, agent })
     return
   }
   if (target.closest('#refresh')) return void load(true)
@@ -196,6 +243,11 @@ async function main(): Promise<void> {
   root.innerHTML = '<div class="empty">Loading the deck…</div>'
 
   root.addEventListener('click', onClick)
+  // The agent picked for a review outlives redraws.
+  root.addEventListener('change', (event) => {
+    const el = event.target as HTMLSelectElement
+    if (el.dataset.agentpick !== undefined) view.agent = el.value
+  })
   // The search writes straight into the view.
   root.addEventListener('input', (event) => {
     const el = event.target as HTMLInputElement

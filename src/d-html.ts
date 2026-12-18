@@ -51,6 +51,13 @@ export type ViewState = {
   setup: boolean
   feedMore: boolean
   pfeed: 'all' | 'needs' | 'pr'
+  /** The Your move row whose review menu is open. */
+  menu?: string
+  /** The installed agents for an agent review (the worker's `deck.agents`), once asked; why none, if so. */
+  agents?: { id: string; name: string }[]
+  agentsNote?: string
+  /** The agent picked for an agent review; the first listed until one is picked. */
+  agent?: string
 }
 
 export const freshView = (): ViewState => ({ rail: 'all', q: '', folds: {}, feed: 'all', setup: false, feedMore: false, pfeed: 'all' })
@@ -143,12 +150,30 @@ export function moveButton(m: MoveItem): string {
   return `<button type="button" class="${cls}" data-copymove="${esc(m.id)}">${esc(m.button)}</button>`
 }
 
-function moveRow(d: DView, m: MoveItem, now: number): string {
-  return `<div class="ny"><span class="bar"></span><div><div class="what"><span class="verb">${esc(m.verb)}</span> ${esc(m.what)}</div><div class="why">${whyHtml(d, m.why)}</div></div><div class="act">${moveButton(m)}<span class="age">${m.at ? age(now - m.at) : ''}</span></div></div>`
+/** A review row's menu: Copilot at Adaptive effort, or an agent picked from Orca's installed ones. */
+export function reviewMenu(m: MoveItem, v: ViewState): string {
+  if (m.action.kind !== 'open') return ''
+  const url = esc(m.action.url)
+  const agents = v.agents
+  const picked = v.agent && agents?.some((a) => a.id === v.agent) ? v.agent : agents?.[0]?.id
+  const agentPart = !agents
+    ? '<span class="small">Listing Orca\'s agents…</span>'
+    : agents.length
+      ? `<select data-agentpick aria-label="Agent for the review">${agents.map((a) => `<option value="${esc(a.id)}"${a.id === picked ? ' selected' : ''}>${esc(a.name)}</option>`).join('')}</select><button type="button" class="btn sm" data-agentreview="${url}">Start agent review</button>`
+      : `<span class="small">${esc(v.agentsNote || 'Orca lists no agents')}</span>`
+  return `<div class="revmenu"><button type="button" class="btn sm" data-copilot="${url}">Request Copilot review (Adaptive)</button><span class="sep">|</span>${agentPart}</div>`
 }
 
-function yourMove(d: DView, now: number): string {
-  const rows = d.moves.map((m) => moveRow(d, m, now)).join('\n')
+function moveRow(d: DView, m: MoveItem, now: number, v: ViewState): string {
+  const review = m.kind === 'review' && m.action.kind === 'open'
+  const open = review && v.menu === m.id
+  const more = review ? `<button type="button" class="btn primary more" data-revmenu="${esc(m.id)}" aria-expanded="${open}" title="Request a review">▾</button>` : ''
+  const button = review ? `<span class="split">${moveButton(m)}${more}</span>` : moveButton(m)
+  return `<div class="ny"><span class="bar"></span><div><div class="what"><span class="verb">${esc(m.verb)}</span> ${esc(m.what)}</div><div class="why">${whyHtml(d, m.why)}</div></div><div class="act">${button}<span class="age">${m.at ? age(now - m.at) : ''}</span></div>${open ? reviewMenu(m, v) : ''}</div>`
+}
+
+function yourMove(d: DView, now: number, v: ViewState): string {
+  const rows = d.moves.map((m) => moveRow(d, m, now, v)).join('\n')
   const s = d.sources
   const from = [s.github.on ? 'your PRs' : '', s.flow.on ? 'the flow' : ''].filter(Boolean)
   const none = from.length
@@ -329,7 +354,7 @@ function platePage(p: PlatePage, now: number, v: ViewState): string {
 export function renderDeck(deck: Deck, now: number, v: ViewState): string {
   const d = deck.d
   const page = v.plate ? d.pages[v.plate] : undefined
-  const main = page ? platePage(page, now, v) : `${yourMove(d, now)}\n${activity(d, now, v)}`
+  const main = page ? platePage(page, now, v) : `${yourMove(d, now, v)}\n${activity(d, now, v)}`
   return `<div class="deck">${header(deck, d, now)}
 <div class="D">
 ${rail(d, v)}
