@@ -2,8 +2,19 @@
   "manifestVersion": 2,
   "id": "flow-deck",
   "name": "Flow Deck",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "One page for your GitHub work: a rail with every piece of work, Your move built from your open PRs and the Pocock flow with one button each, and Activity. Opening a piece of work shows its path to done: a spec's tickets in blocking order, or the PRs of a stack. An empty setting is filled in from gh's sign-in and Orca's projects. A PR waiting for review can ask for one from its row: a Copilot review at Adaptive effort, or a new Orca workspace on its branch with an agent you pick. Otherwise the deck only reads; it never merges, comments or writes to a repo.",
+  "cover": {
+    "path": "media/cover.png",
+    "alt": "Flow Deck's home page: the rail of work on the left, Your move with one button per step, and Activity"
+  },
+  "screenshots": [
+    {
+      "path": "media/screenshot-spec.png",
+      "caption": "A spec's page: its tickets in blocking order, each landed, in a PR, ready, in triage or blocked.",
+      "alt": "Flow Deck open on the spec Wind alerts 2.0: a progress bar, the path to done with seven tickets, and the next move"
+    }
+  ],
   "engines": {
     "orca": ">=1.4.259"
   },
