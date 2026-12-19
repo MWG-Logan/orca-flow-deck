@@ -9,7 +9,8 @@
     "types": "orca plugin types .",
     "typecheck": "tsc --noEmit",
     "test": "orca plugin test .",
-    "render": "node scripts/render-flow.ts"
+    "render": "node scripts/render-flow.ts",
+    "render:demo": "node scripts/render-demo.ts"
   },
   "devDependencies": {
     "@types/node": "24.19.5",
